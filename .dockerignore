@@ -1,0 +1,19 @@
+# Deny everything, then allow only what the image needs.
+*
+!scripts/entrypoint.sh
+!scripts/healthcheck.sh
+!scripts/krb-lib.sh
+
+# templates/ and integrations/ live in the repository but are never part of the image
+# (excluded by the deny-all rule; listed for clarity). Tests, evidence and documentation
+# are kept outside the repository, in ../kerberos-sidecar-support.
+templates/
+integrations/
+
+# Defence in depth: never allow credentials into the build context.
+**/*.keytab
+**/*.kt
+**/krb5cc*
+**/*.pem
+**/*.key
+**/.env
