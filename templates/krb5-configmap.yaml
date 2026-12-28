@@ -1,0 +1,19 @@
+# TEMPLATE: replace the realm and domain placeholders for your environment.
+# Namespace is intentionally omitted; apply with `oc apply -n <namespace>`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-kerberos-config
+  labels:
+    app.kubernetes.io/component: kerberos
+data:
+  krb5.conf: |
+    [libdefaults]
+        default_realm = REALM.EXAMPLE.COM
+        dns_lookup_realm = false
+        dns_lookup_kdc = true
+        rdns = false
+
+    [domain_realm]
+        .realm.example.com = REALM.EXAMPLE.COM
+        realm.example.com = REALM.EXAMPLE.COM

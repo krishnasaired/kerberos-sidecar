@@ -1,0 +1,121 @@
+# REUSABLE TEMPLATE: Kerberos init container + renewal sidecar next to any application.
+# Replace every value marked CHANGEME. The keytab Secret is NOT defined here and must be
+# created out-of-band (see README: `oc create secret generic ... --from-file`).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: example-app
+  labels:
+    app: example-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: example-app
+  template:
+    metadata:
+      labels:
+        app: example-app
+    spec:
+      # Do NOT set runAsUser/fsGroup: the restricted SCC assigns an in-range UID and
+      # fsGroup. All containers in the pod share them, which is what makes the cache
+      # and the 0440 keytab readable across containers.
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+
+      initContainers:
+        # One-shot initial authentication; the app does not start until this succeeds.
+        - name: kerberos-init
+          image: registry.example.com/kerberos-sidecar:1.0.0 # CHANGEME
+          imagePullPolicy: IfNotPresent
+          args: ["init"]
+          env:
+            - name: KRB5_PRINCIPAL
+              value: "service-account@REALM.EXAMPLE.COM" # CHANGEME
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+          volumeMounts:
+            - { name: kerberos-config, mountPath: /etc/krb5.conf, subPath: krb5.conf, readOnly: true }
+            - { name: kerberos-keytab, mountPath: /etc/kerberos, readOnly: true }
+            - { name: kerberos-cache, mountPath: /var/run/kerberos }
+
+      containers:
+        # Your application: only needs krb5.conf and the shared cache (never the keytab).
+        - name: app
+          image: registry.example.com/example-app:1.0.0 # CHANGEME
+          env:
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: kerberos-config, mountPath: /etc/krb5.conf, subPath: krb5.conf, readOnly: true }
+            - { name: kerberos-cache, mountPath: /var/run/kerberos }
+
+        # Periodic refresh: fresh keytab kinit every 4h, retry every 15m,
+        # suspended after 3 consecutive failures (all configurable via env).
+        - name: kerberos-renewal
+          image: registry.example.com/kerberos-sidecar:1.0.0 # CHANGEME
+          imagePullPolicy: IfNotPresent
+          args: ["renew"]
+          env:
+            - name: KRB5_PRINCIPAL
+              value: "service-account@REALM.EXAMPLE.COM" # CHANGEME
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+            - name: KRB5_RENEW_INTERVAL_SECONDS
+              value: "14400"
+            - name: KRB5_RETRY_INTERVAL_SECONDS
+              value: "900"
+            - name: KRB5_MAX_FAILURES
+              value: "3"
+            # Use "0640" only if containers run under different UIDs sharing the fsGroup.
+            - name: KRB5_CACHE_MODE
+              value: "0600"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { cpu: 100m, memory: 64Mi }
+          volumeMounts:
+            - { name: kerberos-config, mountPath: /etc/krb5.conf, subPath: krb5.conf, readOnly: true }
+            - { name: kerberos-keytab, mountPath: /etc/kerberos, readOnly: true }
+            - { name: kerberos-cache, mountPath: /var/run/kerberos }
+          readinessProbe:
+            exec:
+              command: ["/opt/krb/healthcheck.sh"]
+            periodSeconds: 30
+            failureThreshold: 3
+
+      volumes:
+        - name: kerberos-config
+          configMap:
+            name: app-kerberos-config # CHANGEME
+        # Keytab is mounted ONLY from an OpenShift Secret, exposed as krb5.keytab.
+        - name: kerberos-keytab
+          secret:
+            secretName: app-kerberos-keytab # CHANGEME
+            defaultMode: 0440
+            items:
+              - key: keytab # CHANGEME: key name used when the Secret was created
+                path: krb5.keytab
+        # Shared in-memory ticket cache.
+        - name: kerberos-cache
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

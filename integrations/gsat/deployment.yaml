@@ -1,0 +1,235 @@
+# REFERENCE CONFIGURATION ONLY. The source of truth is ccv.cms.gsat-api/openshift/deployment.yaml.
+# This copy is that file with ONLY the kerberos-init and kerberos-renewal containers switched to the
+# generic kerberos-sidecar image. Review against the GSAT repository before use; do not apply from here.
+# The keytab Secret (gsat-kerberos-keytab) is created out-of-band and is not part of this file.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gsat-api
+  labels:
+    app: gsat-api
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: gsat-api
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+
+  template:
+    metadata:
+      labels:
+        app: gsat-api
+
+    spec:
+      imagePullSecrets:
+        - name: ecr-pull-secret
+
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Initial Kerberos authentication
+      initContainers:
+        - name: kerberos-init
+          # Generic Kerberos sidecar image (replaces the full GSAT API image)
+          image: 825982959424.dkr.ecr.us-east-2.amazonaws.com/kerberos-sidecar:1.0.0
+          imagePullPolicy: Always
+
+          # Generic init mode: one-shot kinit; the pod does not start if it fails
+          args: ["init"]
+
+          env:
+            - name: KRB5_PRINCIPAL
+              value: iis_cmsgsat_dev@GOV.COTIVITI.COM
+            - name: KRB5_KEYTAB
+              value: /etc/kerberos/gsat-api.keytab
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/krb5.conf
+              subPath: krb5.conf
+              readOnly: true
+
+            - name: kerberos-keytab
+              mountPath: /etc/kerberos
+              readOnly: true
+
+            - name: kerberos-cache
+              mountPath: /var/run/kerberos
+
+      containers:
+
+        # Main GSAT API container
+        - name: gsat-api
+          image: 825982959424.dkr.ecr.us-east-2.amazonaws.com/gsat-api:1.0.0
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          env:
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+
+          envFrom:
+            - configMapRef:
+                name: gsat-api-config
+            - secretRef:
+                name: gsat-api-secrets
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              # 8Gi download emptyDir (2 x 3 GiB + headroom) is counted here together with logs and writable layer
+              ephemeral-storage: 9Gi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+              ephemeral-storage: 11Gi
+
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/krb5.conf
+              subPath: krb5.conf
+              readOnly: true
+
+            - name: kerberos-cache
+              mountPath: /var/run/kerberos
+
+            # Temporary storage for medical document downloads (FileDownload__TempRoot)
+            - name: gsat-downloads
+              mountPath: /mnt/gsat-downloads
+
+          # Existing TCP health probes
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+
+        # Automatic Kerberos ticket refresh
+        - name: kerberos-renewal
+          # Generic Kerberos sidecar image (replaces the full GSAT API image)
+          image: 825982959424.dkr.ecr.us-east-2.amazonaws.com/kerberos-sidecar:1.0.0
+          imagePullPolicy: Always
+
+          # Generic renew mode: kinit every 4h, retry every 15m, suspend after 3 failures
+          args: ["renew"]
+
+          env:
+            - name: KRB5_PRINCIPAL
+              value: iis_cmsgsat_dev@GOV.COTIVITI.COM
+            - name: KRB5_KEYTAB
+              value: /etc/kerberos/gsat-api.keytab
+            - name: KRB5CCNAME
+              value: FILE:/var/run/kerberos/krb5cc
+            - name: KRB5_RENEW_INTERVAL_SECONDS
+              value: "14400"
+            - name: KRB5_RETRY_INTERVAL_SECONDS
+              value: "900"
+            - name: KRB5_MAX_FAILURES
+              value: "3"
+            - name: KRB5_SUSPENDED_SLEEP_SECONDS
+              value: "3600"
+            - name: KRB5_CACHE_MODE
+              value: "0600"
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+
+          volumeMounts:
+            - name: kerberos-config
+              mountPath: /etc/krb5.conf
+              subPath: krb5.conf
+              readOnly: true
+
+            - name: kerberos-keytab
+              mountPath: /etc/kerberos
+              readOnly: true
+
+            - name: kerberos-cache
+              mountPath: /var/run/kerberos
+
+          readinessProbe:
+            exec:
+              command:
+                - /opt/krb/healthcheck.sh
+            periodSeconds: 30
+            failureThreshold: 3
+
+      volumes:
+
+        # Existing Kerberos configuration
+        - name: kerberos-config
+          configMap:
+            name: gsat-kerberos-config
+
+        # Kerberos keytab Secret
+        - name: kerberos-keytab
+          secret:
+            secretName: gsat-kerberos-keytab
+            defaultMode: 0440
+
+        # Shared in-memory Kerberos ticket cache
+        - name: kerberos-cache
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+
+        # Disk-backed temporary storage for medical document downloads (not in-memory)
+        - name: gsat-downloads
+          emptyDir:
+            sizeLimit: 8Gi
