@@ -1,0 +1,15 @@
+# Credentials: never commit
+*.keytab
+*.kt
+krb5cc*
+*.pem
+*.key
+*.p12
+.env
+.env.*
+
+# Local tooling output
+__pycache__/
+*.pyc
+documentation/generator/manifest.json
+~$*
